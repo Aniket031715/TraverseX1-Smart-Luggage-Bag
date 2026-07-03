@@ -1,0 +1,806 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <TinyGPS++.h>
+
+// ================= CONFIGURATION =================
+const char* ssid     = "SmartBag_WiFi";
+const char* password = "password123";
+const char* targetDeviceName = "realme P3 Ultra 5G";
+#define BUZZER_PIN 27
+
+WebServer server(80);
+HardwareSerial ArduinoSerial(2);   // TX=17, RX=16
+HardwareSerial GPSserial(1);       // RX=4, TX=2
+TinyGPSPlus gps;
+
+// ================= MODE MANAGEMENT =================
+// 0 = STANDBY (no mode selected)
+// 1 = REMOTE CONTROL
+// 2 = FOLLOW ONLY
+// 3 = OBSTACLE AVOIDANCE ONLY (Minion mode)
+// 4 = FOLLOW + OBSTACLE AVOIDANCE
+volatile int currentMode = 0;
+
+// ================= FOLLOW / BLE VARIABLES =================
+volatile int  globalRSSI      = -115;
+volatile int  rawDelta        = 0;
+volatile bool autoFollow      = false;
+unsigned long stateTimer      = 0;
+bool          isBagMoving     = false;
+
+int farCount  = 0;
+int nearCount = 0;
+const int RSSI_THRESHOLD = -77;
+
+int           lastWifiClients       = 0;
+bool          bleWasFoundOnce       = false;
+unsigned long lastSeenTime          = 0;
+bool          alarmActive           = false;
+
+unsigned long followStartTime        = 0;
+unsigned long inactivityInterval     = 120000;
+bool          firstInactivityTriggered = false;
+
+// ================= BUZZER NON-BLOCKING =================
+unsigned long buzTimer  = 0;
+int           buzStep   = 0;
+int           buzPattern = 0;
+
+void triggerBuzzer(int pattern) {
+  buzPattern = pattern;
+  buzStep    = 0;
+  buzTimer   = 0;
+}
+
+void buzzerTick() {
+  unsigned long now = millis();
+  if (buzPattern == 0) {
+    if (!alarmActive) digitalWrite(BUZZER_PIN, LOW);
+    else              digitalWrite(BUZZER_PIN, HIGH);
+    return;
+  }
+  if (now < buzTimer) return;
+  switch (buzPattern) {
+    case 1: // Short beep (WiFi client)
+      if (buzStep == 0) { digitalWrite(BUZZER_PIN, HIGH); buzTimer = now + 200; buzStep++; }
+      else { digitalWrite(BUZZER_PIN, LOW); buzPattern = 0; }
+      break;
+    case 2: // Double beep (BLE found)
+      if (buzStep == 0 || buzStep == 2) { digitalWrite(BUZZER_PIN, HIGH); buzTimer = now + 150; buzStep++; }
+      else if (buzStep == 1)            { digitalWrite(BUZZER_PIN, LOW);  buzTimer = now + 100; buzStep++; }
+      else { digitalWrite(BUZZER_PIN, LOW); buzPattern = 0; }
+      break;
+    case 4: // 5s long pulse (inactivity)
+      if (buzStep == 0) { digitalWrite(BUZZER_PIN, HIGH); buzTimer = now + 5000; buzStep++; }
+      else { digitalWrite(BUZZER_PIN, LOW); buzPattern = 0; }
+      break;
+  }
+}
+
+// ================= HELPERS: FOLLOW RESET =================
+void resetFollowState() {
+  autoFollow   = false;
+  isBagMoving  = false;
+  farCount     = 0;
+  nearCount    = 0;
+  alarmActive  = false;
+  ArduinoSerial.print("F_OFF\n");
+}
+
+// ================= WEB PAGE =================
+String getHTML() {
+  return R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>SmartBag Control</title>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;700;900&family=Rajdhani:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #050810;
+      --surface: #0b0f1e;
+      --card: #0f1525;
+      --accent: #00d4ff;
+      --accent2: #7c3aed;
+      --danger: #ff4060;
+      --success: #00e676;
+      --warn: #ffab00;
+      --bdr: rgba(0,212,255,0.15);
+      --text: #e2e8f0;
+      --muted: rgba(226,232,240,0.45);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    body {
+      background: var(--bg); color: var(--text);
+      font-family: 'Rajdhani', sans-serif;
+      min-height: 100vh; display: flex; justify-content: center; align-items: flex-start;
+      overflow-x: hidden;
+    }
+    #app {
+      width: 100%; max-width: 440px;
+      padding: 20px 16px 40px;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+
+    /* ---- HEADER ---- */
+    .hdr { text-align: center; padding: 10px 0 4px; }
+    .hdr h1 {
+      font-family: 'Orbitron', sans-serif; font-size: 22px;
+      font-weight: 900; letter-spacing: 4px;
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .hdr p { font-size: 10px; letter-spacing: 3px; color: var(--muted); margin-top: 4px; }
+
+    /* ---- MODE SELECTOR ---- */
+    .mode-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+    }
+    .mode-card {
+      background: var(--card); border: 1px solid var(--bdr);
+      border-radius: 18px; padding: 16px 12px; cursor: pointer;
+      transition: all 0.2s ease; text-align: center; user-select: none;
+      position: relative; overflow: hidden;
+    }
+    .mode-card::before {
+      content: ''; position: absolute; inset: 0; border-radius: 18px;
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      opacity: 0; transition: opacity 0.2s ease;
+    }
+    .mode-card.active::before { opacity: 0.12; }
+    .mode-card.active { border-color: var(--accent); box-shadow: 0 0 20px rgba(0,212,255,0.2); }
+    .mode-card .icon { font-size: 28px; margin-bottom: 8px; position: relative; }
+    .mode-card .name {
+      font-family: 'Orbitron', sans-serif; font-size: 9px;
+      letter-spacing: 1.5px; color: var(--text); position: relative;
+    }
+    .mode-card .desc { font-size: 11px; color: var(--muted); margin-top: 4px; position: relative; }
+    .mode-card:active { transform: scale(0.96); }
+
+    /* ---- STATUS BAR ---- */
+    .status-bar {
+      background: var(--card); border: 1px solid var(--bdr);
+      border-radius: 16px; padding: 12px 16px;
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 8px;
+    }
+    .stat { text-align: center; flex: 1; }
+    .stat-val { font-family: 'Orbitron', sans-serif; font-size: 14px; color: var(--accent); }
+    .stat-lbl { font-size: 9px; letter-spacing: 1px; color: var(--muted); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); display: inline-block; animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+
+    /* ---- ACTIVE MODE PANEL ---- */
+    #mode-panel { display: none; flex-direction: column; gap: 14px; }
+    #mode-panel.visible { display: flex; }
+
+    .panel-header {
+      display: flex; align-items: center; justify-content: space-between;
+      background: var(--card); border: 1px solid var(--bdr);
+      border-radius: 16px; padding: 14px 16px;
+    }
+    .panel-title { font-family: 'Orbitron', sans-serif; font-size: 13px; color: var(--accent); }
+    .panel-sub   { font-size: 11px; color: var(--muted); margin-top: 3px; }
+    .exit-btn {
+      background: rgba(255,64,96,0.15); border: 1px solid rgba(255,64,96,0.4);
+      color: var(--danger); border-radius: 10px; padding: 8px 14px;
+      font-family: 'Orbitron', sans-serif; font-size: 9px; letter-spacing: 1px;
+      cursor: pointer; white-space: nowrap;
+    }
+    .exit-btn:active { background: var(--danger); color: white; }
+
+    /* ---- REMOTE CONTROL GRID ---- */
+    .remote-wrap { background: var(--card); border: 1px solid var(--bdr); border-radius: 20px; padding: 20px; }
+    .remote-grid {
+      display: grid;
+      grid-template-areas:
+        "fl  up  fr"
+        "lft stp rgt"
+        "bl  dn  br";
+      gap: 10px; justify-content: center;
+    }
+    .rbtn {
+      width: 88px; height: 88px; border-radius: 20px;
+      background: var(--surface); border: 1px solid var(--bdr);
+      display: flex; flex-direction: column; justify-content: center; align-items: center;
+      cursor: pointer; user-select: none; touch-action: none;
+      transition: all 0.12s ease;
+    }
+    .rbtn svg { width: 26px; height: 26px; }
+    .rbtn span { font-family: 'Orbitron', sans-serif; font-size: 7px; letter-spacing: 1px; color: var(--muted); margin-top: 3px; }
+    .rbtn:active, .rbtn.pressed { transform: scale(0.91); background: var(--accent); border-color: white; box-shadow: 0 0 20px rgba(0,212,255,0.5); }
+    .rbtn-stop { grid-area: stp; border-color: rgba(255,64,96,0.4); }
+    .rbtn-stop span { color: var(--danger); font-size: 11px; font-weight: bold; font-family: 'Orbitron', sans-serif; }
+    .rbtn-stop:active { background: var(--danger); }
+    .rbtn-diag { background: rgba(0,212,255,0.04); }
+    .rbtn-up{grid-area:up} .rbtn-dn{grid-area:dn}
+    .rbtn-lft{grid-area:lft} .rbtn-rgt{grid-area:rgt}
+    .rbtn-fl{grid-area:fl} .rbtn-fr{grid-area:fr}
+    .rbtn-bl{grid-area:bl} .rbtn-br{grid-area:br}
+
+    /* ---- FOLLOW / OA PANEL ---- */
+    .follow-panel { background: var(--card); border: 1px solid var(--bdr); border-radius: 20px; padding: 20px; }
+    .toggle-btn {
+      width: 100%; padding: 18px; border-radius: 14px; border: none;
+      font-family: 'Orbitron', sans-serif; font-size: 14px; letter-spacing: 2px;
+      cursor: pointer; font-weight: bold; transition: all 0.2s ease;
+    }
+    .toggle-btn.on  { background: var(--success); color: #050810; box-shadow: 0 0 25px rgba(0,230,118,0.3); }
+    .toggle-btn.off { background: var(--surface);  color: var(--text); border: 1px solid var(--bdr); }
+    .toggle-btn:active { transform: scale(0.97); }
+
+    .info-msg {
+      text-align: center; padding: 10px;
+      font-family: 'Orbitron', sans-serif; font-size: 11px; letter-spacing: 1px;
+      color: var(--warn); min-height: 36px;
+    }
+    .metrics { display: flex; gap: 10px; }
+    .metric {
+      flex: 1; background: var(--surface); border: 1px solid var(--bdr);
+      border-radius: 12px; padding: 12px; text-align: center;
+    }
+    .metric-val { font-family: 'Orbitron', sans-serif; font-size: 18px; color: var(--accent); }
+    .metric-lbl { font-size: 9px; letter-spacing: 1px; color: var(--muted); margin-top: 3px; }
+    .gps-box {
+      background: var(--surface); border: 1px solid var(--bdr);
+      border-radius: 12px; padding: 12px; text-align: center;
+      font-family: monospace; color: #38bdf8; font-size: 13px; line-height: 1.6;
+    }
+
+    /* ---- OA ONLY PANEL ---- */
+    .oa-panel { background: var(--card); border: 1px solid var(--bdr); border-radius: 20px; padding: 20px; text-align: center; }
+    .oa-status {
+      font-family: 'Orbitron', sans-serif; font-size: 28px; letter-spacing: 4px;
+      padding: 20px 0; color: var(--success);
+    }
+    .oa-desc { color: var(--muted); font-size: 13px; line-height: 1.6; }
+
+    /* ---- COMPASS DATA ---- */
+    .comp-val { font-size: 20px; color: var(--warn); font-family: 'Orbitron', sans-serif; }
+  </style>
+</head>
+<body>
+<div id="app">
+
+  <!-- HEADER -->
+  <div class="hdr">
+    <h1>SMARTBAG</h1>
+    <p>UNIFIED CONTROL SYSTEM</p>
+  </div>
+
+  <!-- STATUS BAR -->
+  <div class="status-bar">
+    <div class="stat">
+      <div class="stat-val" id="s-rssi">--</div>
+      <div class="stat-lbl">dBm</div>
+    </div>
+    <div class="stat">
+      <div class="stat-val"><span class="dot"></span></div>
+      <div class="stat-lbl">LINK</div>
+    </div>
+    <div class="stat">
+      <div class="stat-val" id="s-mode">STANDBY</div>
+      <div class="stat-lbl">MODE</div>
+    </div>
+    <div class="stat">
+      <div class="stat-val" id="s-gps-ind">--</div>
+      <div class="stat-lbl">GPS</div>
+    </div>
+  </div>
+
+  <!-- MODE SELECTOR (shown when no mode active) -->
+  <div id="mode-selector">
+    <div style="font-family:'Orbitron',sans-serif; font-size:10px; letter-spacing:2px; color:var(--muted); text-align:center; margin-bottom:4px;">SELECT MODE</div>
+    <div class="mode-grid">
+      <div class="mode-card" onclick="selectMode(1)">
+        <div class="icon">🕹️</div>
+        <div class="name">REMOTE</div>
+        <div class="desc">Manual control</div>
+      </div>
+      <div class="mode-card" onclick="selectMode(2)">
+        <div class="icon">🎯</div>
+        <div class="name">FOLLOW</div>
+        <div class="desc">BLE tracking</div>
+      </div>
+      <div class="mode-card" onclick="selectMode(3)">
+        <div class="icon">🤖</div>
+        <div class="name">MINION</div>
+        <div class="desc">Obstacle roam</div>
+      </div>
+      <div class="mode-card" onclick="selectMode(4)">
+        <div class="icon">🧠</div>
+        <div class="name">SMART</div>
+        <div class="desc">Follow + avoid</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ACTIVE MODE PANEL -->
+  <div id="mode-panel">
+
+    <!-- Panel header with back button -->
+    <div class="panel-header">
+      <div>
+        <div class="panel-title" id="panel-title">--</div>
+        <div class="panel-sub"  id="panel-sub">--</div>
+      </div>
+      <div class="exit-btn" onclick="exitMode()">✕ EXIT</div>
+    </div>
+
+    <!-- MODE 1: REMOTE CONTROL -->
+    <div id="panel-remote" style="display:none">
+      <div class="remote-wrap">
+        <div class="remote-grid">
+          <div class="rbtn rbtn-diag rbtn-fl" onclick="send('G')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="17" y1="17" x2="7" y2="7"/><polyline points="7 17 7 7 17 7"/></svg>
+            <span>45° FL</span>
+          </div>
+          <div class="rbtn rbtn-up" onmousedown="send('F')" onmouseup="send('S')" ontouchstart="send('F')" ontouchend="send('S')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg>
+            <span>FWD</span>
+          </div>
+          <div class="rbtn rbtn-diag rbtn-fr" onclick="send('H')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+            <span>45° FR</span>
+          </div>
+          <div class="rbtn rbtn-lft" onclick="send('L')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+            <span>90° L</span>
+          </div>
+          <div class="rbtn rbtn-stop" onclick="send('S')"><span>STOP</span></div>
+          <div class="rbtn rbtn-rgt" onclick="send('R')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+            <span>90° R</span>
+          </div>
+          <div class="rbtn rbtn-diag rbtn-bl" onclick="send('I')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="17" y1="7" x2="7" y2="17"/><polyline points="17 17 7 17 7 7"/></svg>
+            <span>45° BL</span>
+          </div>
+          <div class="rbtn rbtn-dn" onmousedown="send('B')" onmouseup="send('S')" ontouchstart="send('B')" ontouchend="send('S')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
+            <span>BWD</span>
+          </div>
+          <div class="rbtn rbtn-diag rbtn-br" onclick="send('J')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="7" y1="7" x2="17" y2="17"/><polyline points="7 17 17 17 17 7"/></svg>
+            <span>45° BR</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODE 2: FOLLOW ONLY -->
+    <div id="panel-follow" style="display:none">
+      <div class="follow-panel">
+        <div class="info-msg" id="follow-msg">SYSTEM STANDBY</div>
+        <button class="toggle-btn on" id="follow-btn" onclick="toggleFollow()">START FOLLOW</button>
+        <div class="metrics" style="margin-top:14px">
+          <div class="metric"><div class="metric-val" id="f-rssi">--</div><div class="metric-lbl">dBm</div></div>
+          <div class="metric"><div class="metric-val comp-val" id="f-comp">0°</div><div class="metric-lbl">ROTATION</div></div>
+        </div>
+        <div class="gps-box" id="f-gps" style="margin-top:10px">Searching GPS...</div>
+      </div>
+    </div>
+
+    <!-- MODE 3: MINION / OA ONLY -->
+    <div id="panel-oa" style="display:none">
+      <div class="oa-panel">
+        <div class="oa-status" id="oa-status">ROAMING</div>
+        <div class="oa-desc">Bag is navigating autonomously.<br>Obstacles are avoided automatically.<br>Motor logic runs fully on Arduino.</div>
+        <div class="metrics" style="margin-top:16px">
+          <div class="metric"><div class="metric-val" style="color:var(--success)">AUTO</div><div class="metric-lbl">DRIVE</div></div>
+          <div class="metric"><div class="metric-val" style="color:var(--warn)">OA</div><div class="metric-lbl">ACTIVE</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODE 4: FOLLOW + OA -->
+    <div id="panel-smart" style="display:none">
+      <div class="follow-panel">
+        <div class="info-msg" id="smart-msg">SYSTEM STANDBY</div>
+        <button class="toggle-btn on" id="smart-btn" onclick="toggleSmartFollow()">START SMART FOLLOW</button>
+        <div class="metrics" style="margin-top:14px">
+          <div class="metric"><div class="metric-val" id="sm-rssi">--</div><div class="metric-lbl">dBm</div></div>
+          <div class="metric"><div class="metric-val comp-val" id="sm-comp">0°</div><div class="metric-lbl">ROTATION</div></div>
+        </div>
+        <div class="gps-box" id="sm-gps" style="margin-top:10px">Searching GPS...</div>
+      </div>
+    </div>
+
+  </div><!-- end mode-panel -->
+
+</div><!-- end app -->
+
+<script>
+  let activeMode = 0;
+  let followOn   = false;
+  let smartOn    = false;
+  let compStarted = false;
+
+  const modeInfo = {
+    1: { title: 'REMOTE CONTROL', sub: 'Manual directional control' },
+    2: { title: 'FOLLOW ONLY',    sub: 'BLE proximity tracking + compass' },
+    3: { title: 'MINION MODE',    sub: 'Autonomous obstacle roaming' },
+    4: { title: 'SMART FOLLOW',   sub: 'BLE follow + obstacle avoidance' }
+  };
+
+  function selectMode(m) {
+    activeMode = m;
+    fetch('/mode?m=' + m);
+    document.getElementById('mode-selector').style.display = 'none';
+    document.getElementById('mode-panel').classList.add('visible');
+
+    document.getElementById('panel-title').innerText = modeInfo[m].title;
+    document.getElementById('panel-sub').innerText   = modeInfo[m].sub;
+
+    ['remote','follow','oa','smart'].forEach(p => {
+      document.getElementById('panel-' + p).style.display = 'none';
+    });
+
+    if (m === 1) document.getElementById('panel-remote').style.display = 'block';
+    if (m === 2) document.getElementById('panel-follow').style.display = 'block';
+    if (m === 3) {
+      document.getElementById('panel-oa').style.display = 'block';
+      fetch('/oa_start'); // Signal Arduino to enter OA-only mode
+    }
+    if (m === 4) document.getElementById('panel-smart').style.display = 'block';
+
+    updateStatusMode();
+    startCompass();
+  }
+
+  function exitMode() {
+    // Stop everything cleanly
+    if (activeMode === 2) { followOn = false; fetch('/toggle_follow_off'); }
+    if (activeMode === 4) { smartOn  = false; fetch('/toggle_smart_off');  }
+    fetch('/stop_all');
+    fetch('/mode?m=0');
+    activeMode = 0; followOn = false; smartOn = false;
+    document.getElementById('mode-selector').style.display = 'block';
+    document.getElementById('mode-panel').classList.remove('visible');
+    updateStatusMode();
+  }
+
+  function updateStatusMode() {
+    const names = {0:'STANDBY',1:'REMOTE',2:'FOLLOW',3:'MINION',4:'SMART'};
+    document.getElementById('s-mode').innerText = names[activeMode] || 'STANDBY';
+  }
+
+  // ---- REMOTE ----
+  function send(cmd) { if (activeMode === 1) fetch('/' + cmd); }
+
+  // ---- FOLLOW ONLY ----
+  function toggleFollow() {
+    followOn = !followOn;
+    fetch('/toggle_follow');
+    if (followOn) lockReference(); // lock heading baseline when starting
+    updateFollowBtn();
+  }
+  function updateFollowBtn() {
+    const btn = document.getElementById('follow-btn');
+    btn.innerText = followOn ? 'STOP FOLLOW' : 'START FOLLOW';
+    btn.className = followOn ? 'toggle-btn off' : 'toggle-btn on';
+  }
+
+  // ---- SMART FOLLOW ----
+  function toggleSmartFollow() {
+    smartOn = !smartOn;
+    fetch('/toggle_smart');
+    if (smartOn) lockReference(); // lock heading baseline when starting
+    updateSmartBtn();
+  }
+  function updateSmartBtn() {
+    const btn = document.getElementById('smart-btn');
+    btn.innerText = smartOn ? 'STOP SMART FOLLOW' : 'START SMART FOLLOW';
+    btn.className = smartOn ? 'toggle-btn off' : 'toggle-btn on';
+  }
+
+  // ---- COMPASS ----
+  let referenceHeading  = null;
+  let currentHeading    = null;
+  let correctionPending = false;
+
+  function lockReference() {
+    // Will be set on next sensor reading if not yet available
+    referenceHeading = currentHeading;
+  }
+
+  function startCompass() {
+    if (compStarted) return;
+    if (typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function') {
+      DeviceOrientationEvent.requestPermission();
+    }
+    window.addEventListener('deviceorientation', (e) => {
+      let h = e.webkitCompassHeading || e.alpha;
+      if (h == null) return;
+      currentHeading = h;
+      // Lazy init: set reference on very first reading after lockReference called
+      if (referenceHeading === null) referenceHeading = h;
+    });
+    setInterval(() => {
+      if (currentHeading === null || referenceHeading === null) return;
+
+      let delta = currentHeading - referenceHeading;
+      if (delta >  180) delta -= 360;
+      if (delta < -180) delta += 360;
+      delta = Math.round(delta);
+
+      // Always reset so next tick measures fresh movement only
+      referenceHeading = currentHeading;
+
+      if (correctionPending) return;
+      if (Math.abs(delta) < 25) return;
+
+      let toSend = delta;
+      if (toSend >  30) toSend =  30;
+      if (toSend < -30) toSend = -30;
+
+      fetch('/comp?d=' + toSend);
+
+      correctionPending = true;
+      setTimeout(() => { correctionPending = false; }, 1500);
+    }, 1000);
+    compStarted = true;
+  }
+
+  // ---- POLLING ----
+  function update() {
+    fetch('/get_data').then(r => r.json()).then(d => {
+      // Status bar
+      document.getElementById('s-rssi').innerText = (d.rssi <= -110) ? 'LOST' : d.rssi;
+      document.getElementById('s-gps-ind').innerText = d.gps_fix ? 'FIX' : 'SRCH';
+
+      // Follow panel
+      document.getElementById('f-rssi').innerText = (d.rssi <= -110) ? 'LOST' : d.rssi;
+      document.getElementById('f-comp').innerText = d.raw_d + '°';
+      document.getElementById('f-gps').innerHTML  = d.gps;
+
+      // Smart panel
+      document.getElementById('sm-rssi').innerText = (d.rssi <= -110) ? 'LOST' : d.rssi;
+      document.getElementById('sm-comp').innerText  = d.raw_d + '°';
+      document.getElementById('sm-gps').innerHTML   = d.gps;
+
+      // Follow msg
+      if (activeMode === 2) {
+        document.getElementById('follow-msg').innerText =
+          followOn ? (d.ready ? (d.moving ? 'MOVING' : 'WAITING') : 'STABILIZING...') : 'SYSTEM STANDBY';
+      }
+      // Smart msg
+      if (activeMode === 4) {
+        document.getElementById('smart-msg').innerText =
+          smartOn ? (d.ready ? (d.moving ? 'MOVING + OA' : 'WAITING') : 'STABILIZING...') : 'SYSTEM STANDBY';
+      }
+
+      // Sync button states if needed
+      if (activeMode === 2) { followOn = d.follow; updateFollowBtn(); }
+      if (activeMode === 4) { smartOn  = d.smart;  updateSmartBtn();  }
+    }).catch(()=>{});
+  }
+  setInterval(update, 250);
+</script>
+</body>
+</html>
+)rawliteral";
+}
+
+// ================= BLE TASK (CORE 0) =================
+void bleTask(void * pvParameters) {
+  BLEDevice::init("");
+  BLEScan* pBLEScan = BLEDevice::getScan();
+  pBLEScan->setActiveScan(true);
+  pBLEScan->setWindow(30);
+  for (;;) {
+    BLEScanResults results = pBLEScan->start(1, false);
+    bool found = false;
+    for (int i = 0; i < results.getCount(); i++) {
+      if (results.getDevice(i).getName() == targetDeviceName) {
+        globalRSSI   = results.getDevice(i).getRSSI();
+        lastSeenTime = millis();
+        found = true;
+        break;
+      }
+    }
+    if (!found) globalRSSI = -115;
+    pBLEScan->clearResults();
+    delay(10);
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  ArduinoSerial.begin(9600, SERIAL_8N1, 16, 17);
+  GPSserial.begin(9600, SERIAL_8N1, 4, 2);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  WiFi.softAP(ssid, password);
+
+  // ---- Main page ----
+  server.on("/", []() { server.send(200, "text/html", getHTML()); });
+
+  // ---- Mode selector ----
+  server.on("/mode", []() {
+    if (server.hasArg("m")) {
+      int newMode = server.arg("m").toInt();
+      // Clean up old mode before switching
+      if (currentMode == 2 || currentMode == 4) resetFollowState();
+      if (currentMode == 3) ArduinoSerial.print("OA_OFF\n");
+      currentMode = newMode;
+      // Tell Arduino which mode we're in
+      ArduinoSerial.print("MODE_" + String(newMode) + "\n");
+      // Initialize new mode on Arduino side
+      if (currentMode == 3) ArduinoSerial.print("OA_ON\n");
+    }
+    server.send(200);
+  });
+
+  // ---- Stop all ----
+  server.on("/stop_all", []() {
+    resetFollowState();
+    ArduinoSerial.print("F_OFF\n");
+    ArduinoSerial.print("OA_OFF\n");
+    ArduinoSerial.print("S\n");
+    server.send(200);
+  });
+
+  // ---- Force-off helpers used by exitMode() ----
+  server.on("/toggle_follow_off", []() {
+    autoFollow = false; isBagMoving = false; alarmActive = false;
+    farCount = 0; nearCount = 0;
+    ArduinoSerial.print("F_OFF\n");
+    server.send(200);
+  });
+  server.on("/toggle_smart_off", []() {
+    autoFollow = false; isBagMoving = false; alarmActive = false;
+    farCount = 0; nearCount = 0;
+    ArduinoSerial.print("F_OFF\n");
+    ArduinoSerial.print("OA_OFF\n");
+    server.send(200);
+  });
+
+  // ---- Remote control endpoints (MODE 1 only) ----
+  server.on("/F", []() { if (currentMode == 1) ArduinoSerial.print("F\n"); server.send(200); });
+  server.on("/B", []() { if (currentMode == 1) ArduinoSerial.print("B\n"); server.send(200); });
+  server.on("/S", []() { if (currentMode == 1) ArduinoSerial.print("S\n"); server.send(200); });
+  server.on("/L", []() { if (currentMode == 1) ArduinoSerial.print("L\n"); server.send(200); });
+  server.on("/R", []() { if (currentMode == 1) ArduinoSerial.print("R\n"); server.send(200); });
+  server.on("/G", []() { if (currentMode == 1) ArduinoSerial.print("G\n"); server.send(200); });
+  server.on("/H", []() { if (currentMode == 1) ArduinoSerial.print("H\n"); server.send(200); });
+  server.on("/I", []() { if (currentMode == 1) ArduinoSerial.print("I\n"); server.send(200); });
+  server.on("/J", []() { if (currentMode == 1) ArduinoSerial.print("J\n"); server.send(200); });
+
+  // ---- Follow only toggle (MODE 2) ----
+  server.on("/toggle_follow", []() {
+    if (currentMode == 2) {
+      autoFollow = !autoFollow;
+      stateTimer = millis();
+      farCount = 0; nearCount = 0;
+      if (autoFollow) {
+        followStartTime = millis();
+        inactivityInterval = 120000;
+        firstInactivityTriggered = false;
+      } else {
+        ArduinoSerial.print("F_OFF\n");
+        isBagMoving = false;
+        alarmActive = false;
+      }
+    }
+    server.send(200);
+  });
+
+  // ---- Smart follow toggle (MODE 4) ----
+  server.on("/toggle_smart", []() {
+    if (currentMode == 4) {
+      autoFollow = !autoFollow;
+      stateTimer = millis();
+      farCount = 0; nearCount = 0;
+      if (autoFollow) {
+        followStartTime = millis();
+        inactivityInterval = 120000;
+        firstInactivityTriggered = false;
+        ArduinoSerial.print("OA_ON\n"); // Enable OA on Arduino side
+      } else {
+        ArduinoSerial.print("F_OFF\n");
+        ArduinoSerial.print("OA_OFF\n");
+        isBagMoving = false;
+        alarmActive = false;
+      }
+    }
+    server.send(200);
+  });
+
+  // ---- Compass ----
+  server.on("/comp", []() {
+    if (server.hasArg("d")) {
+      rawDelta = server.arg("d").toInt();
+      // JS already caps to 30 degrees and applies deadband before sending
+      if (rawDelta != 0 && isBagMoving && (currentMode == 2 || currentMode == 4)) {
+        char dir = (rawDelta > 0) ? 'R' : 'L';
+        ArduinoSerial.print(String(dir) + String(abs(rawDelta)) + "\n");
+      }
+    }
+    server.send(200);
+  });
+
+  // ---- Data endpoint ----
+  server.on("/get_data", []() {
+    bool ready   = (millis() - stateTimer > 10000);
+    bool gps_fix = gps.location.isValid();
+    String g = gps_fix
+      ? "LAT: " + String(gps.location.lat(), 5) + "<br>LNG: " + String(gps.location.lng(), 5)
+      : "Waiting for fix...";
+    String json = "{\"rssi\":"   + String(globalRSSI)
+                + ",\"raw_d\":"  + String(rawDelta)
+                + ",\"follow\":" + String(autoFollow ? 1 : 0)
+                + ",\"smart\":"  + String((autoFollow && currentMode == 4) ? 1 : 0)
+                + ",\"ready\":"  + String(ready ? 1 : 0)
+                + ",\"moving\":" + String(isBagMoving ? 1 : 0)
+                + ",\"mode\":"   + String(currentMode)
+                + ",\"gps_fix\":" + String(gps_fix ? 1 : 0)
+                + ",\"gps\":\""  + g + "\"}";
+    server.send(200, "application/json", json);
+  });
+
+  server.begin();
+  xTaskCreatePinnedToCore(bleTask, "BLE", 10000, NULL, 1, NULL, 0);
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+  server.handleClient();
+  buzzerTick();
+  while (GPSserial.available()) gps.encode(GPSserial.read());
+
+  unsigned long now = millis();
+
+  // WiFi client change beep
+  int currentClients = WiFi.softAPgetStationNum();
+  if (currentClients != lastWifiClients) {
+    triggerBuzzer(1);
+    lastWifiClients = currentClients;
+  }
+
+  // BLE first-found double beep
+  if (globalRSSI > -100 && !bleWasFoundOnce) {
+    triggerBuzzer(2);
+    bleWasFoundOnce = true;
+    alarmActive = false;
+  }
+
+  // ---- Follow logic (MODE 2 & 4) ----
+  if ((currentMode == 2 || currentMode == 4) && autoFollow && (now - stateTimer > 10000)) {
+
+    // Inactivity beep
+    if (now - followStartTime > inactivityInterval) {
+      triggerBuzzer(4);
+      followStartTime = now;
+      if (!firstInactivityTriggered) { inactivityInterval = 30000; firstInactivityTriggered = true; }
+    }
+
+    // BLE lost
+    if (now - lastSeenTime > 2000) {
+      if (isBagMoving) { ArduinoSerial.print("F_OFF\n"); isBagMoving = false; }
+      globalRSSI = -115;
+      farCount = 0; nearCount = 0;
+      if (bleWasFoundOnce) alarmActive = true;
+    } else {
+      alarmActive = false;
+      if (globalRSSI <= RSSI_THRESHOLD) { farCount++;  nearCount = 0; }
+      else                               { nearCount++; farCount  = 0; }
+
+      if (!isBagMoving && farCount >= 3) {
+        ArduinoSerial.print("F_ON\n");
+        isBagMoving = true; farCount = 0;
+      } else if (isBagMoving && nearCount >= 2) {
+        ArduinoSerial.print("F_OFF\n");
+        isBagMoving = false; nearCount = 0;
+      }
+    }
+  }
+}

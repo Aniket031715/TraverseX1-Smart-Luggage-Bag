@@ -1,0 +1,360 @@
+#include <SoftwareSerial.h>
+SoftwareSerial espSerial(7, 8); // RX=7, TX=8
+
+// ================= PINS =================
+const int IN1 = 2;  const int IN2 = 3;    // Motor Right
+const int IN3 = 4;  const int IN4 = 5;    // Motor Left
+const int ENA = 6;  const int ENB = 11;
+const int LED_PIN = 13;
+
+const int trigPin   = 9;
+const int echoFront = 10;
+const int echoLeft  = 12;
+const int echoRight = 13; // Note: shares with LED_PIN — use LED on separate pin if needed
+
+// ================= CALIBRATION =================
+const int R_MAX          = 255;
+const int L_MAX          = 255;
+const float MS_PER_DEGREE = 6.66;
+
+// ================= OA CONSTANTS =================
+const int MIN_SPEED_FLOOR  = 102;   // 40% of 255
+const int STOP_THRESHOLD   = 15;    // cm
+const int EXIT_THRESHOLD   = 25;    // cm
+const int SWEEP_TIME       = 750;   // ms
+const int REVERSE_DURATION = 2000;  // ms
+
+// ================= MODE =================
+// 0 = STANDBY
+// 1 = REMOTE CONTROL
+// 2 = FOLLOW ONLY
+// 3 = OA ONLY (Minion)
+// 4 = FOLLOW + OA
+// Starts at 1 so remote commands work immediately without waiting for ESP32 to send MODE_1
+int currentMode = 1;
+
+// ================= STATE: FOLLOW (modes 2 & 4) =================
+bool forwardActive = false;
+bool isTurning     = false;
+unsigned long turnEndTime  = 0;
+char currentTurnDir = ' ';
+
+// ================= STATE: OA (modes 3 & 4) =================
+enum OA_State { DRIVE, STOPPED, REVERSING, SWEEPING_OA };
+OA_State currentOAState = DRIVE;
+
+unsigned long lastChangeTime  = 0;
+int prevDF = 999, prevDL = 999, prevDR = 999;
+unsigned long stateStartTime  = 0;
+
+// ================= SETUP =================
+void setup() {
+  espSerial.begin(9600);
+  Serial.begin(9600);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(ENA, OUTPUT); pinMode(ENB, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  pinMode(trigPin,   OUTPUT);
+  pinMode(echoFront, INPUT);
+  pinMode(echoLeft,  INPUT);
+  pinMode(echoRight, INPUT);
+
+  stopImmediate();
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+
+  // ---- 1. READ COMMANDS FROM ESP32 ----
+  if (espSerial.available()) {
+    String cmd = espSerial.readStringUntil('\n');
+    cmd.trim();
+
+    // --- Mode selection ---
+    if      (cmd == "MODE_1") { setMode(1); }
+    else if (cmd == "MODE_2") { setMode(2); }
+    else if (cmd == "MODE_3") { setMode(3); }
+    else if (cmd == "MODE_4") { setMode(4); }
+    else if (cmd == "MODE_0") { setMode(0); }
+
+    // --- OA on/off signals (for mode 4) ---
+    else if (cmd == "OA_ON")  { if (currentMode == 4) currentOAState = DRIVE; }
+    else if (cmd == "OA_OFF") { stopImmediate(); }
+
+    // --- Remote control (MODE 1) ---
+    else if (currentMode == 1) {
+      if (cmd.length() == 1) {
+        char c = cmd.charAt(0);
+        switch (c) {
+          case 'F': moveForward();  break;
+          case 'B': moveBackward(); break;
+          case 'S': stopImmediate(); break;
+          case 'L': pivotDeg('L', 90);  break;
+          case 'R': pivotDeg('R', 90);  break;
+          case 'G': pivotDeg('L', 45);  break;  // Forward-Left 45
+          case 'H': pivotDeg('R', 45);  break;  // Forward-Right 45
+          case 'I': pivotDeg('L', 45);  break;  // Back-Left 45
+          case 'J': pivotDeg('R', 45);  break;  // Back-Right 45
+        }
+      }
+    }
+
+    // --- Follow commands (MODE 2 & 4) ---
+    else if (currentMode == 2 || currentMode == 4) {
+      if      (cmd == "F_ON")  { forwardActive = true;  digitalWrite(LED_PIN, HIGH); currentOAState = DRIVE; moveForward(); }
+      else if (cmd == "F_OFF") { forwardActive = false; digitalWrite(LED_PIN, LOW);  stopImmediate(); }
+      else if (cmd == "S180")  { startTurning('R', 180); }
+      else if (cmd == "S360")  { startTurning('R', 360); }
+      else if (cmd.startsWith("L")) { startTurning('L', cmd.substring(1).toInt()); }
+      else if (cmd.startsWith("R")) { startTurning('R', cmd.substring(1).toInt()); }
+    }
+  }
+
+  // ---- 2. EXECUTE MODE LOGIC ----
+  // Note: motors hold their last state unless explicitly changed.
+  // We only need to run continuous logic (OA, timed turns) here.
+  // One-shot commands (F, B, S, F_ON, F_OFF) are handled above in the cmd block.
+  switch (currentMode) {
+
+    case 0: // STANDBY — only stop if motors are somehow running (don't spam)
+      // No continuous logic needed; motors are stopped by setMode(0)
+      break;
+
+    case 1: // REMOTE CONTROL
+      // One-shot commands handled in cmd block above.
+      // Motors hold state between commands — nothing to do here.
+      break;
+
+    case 2: // FOLLOW ONLY (no OA)
+      // Only need to manage timed compass turns.
+      // F_ON/F_OFF set forwardActive and call moveForward/stopImmediate directly.
+      if (isTurning) {
+        updateTimedTurn();
+      }
+      // Do NOT call moveForward() here every tick — it's called once on F_ON receipt
+      break;
+
+    case 3: // MINION / OA ONLY
+      // OA is continuous — runs every loop tick
+      runObstacleAvoidance();
+      break;
+
+    case 4: // FOLLOW + OA
+      if (isTurning) {
+        updateTimedTurn();
+      } else if (forwardActive) {
+        // OA is continuous while following
+        runObstacleAvoidance();
+      }
+      // F_OFF is handled in cmd block and calls stopImmediate directly
+      break;
+  }
+}
+
+// ================= MODE SWITCHER =================
+void setMode(int m) {
+  currentMode    = m;
+  forwardActive  = false;
+  isTurning      = false;
+  currentOAState = DRIVE;
+  lastChangeTime = millis();
+  stopImmediate();
+  digitalWrite(LED_PIN, LOW);
+}
+
+// ================= REMOTE HELPERS =================
+void moveForward() {
+  analogWrite(ENA, R_MAX);
+  analogWrite(ENB, L_MAX);
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+}
+
+void moveBackward() {
+  analogWrite(ENA, R_MAX);
+  analogWrite(ENB, L_MAX);
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+}
+
+// Blocking pivot used only in REMOTE mode (mode 1)
+void pivotDeg(char dir, int deg) {
+  int duration = (int)(deg * MS_PER_DEGREE);
+  analogWrite(ENA, R_MAX);
+  analogWrite(ENB, L_MAX);
+  if (dir == 'L') {
+    digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  } else {
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+    digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+  }
+  delay(duration);
+  stopImmediate();
+}
+
+// ================= FOLLOW TURN HELPERS =================
+void startTurning(char dir, int deg) {
+  int speedR = (deg >= 180) ? 190 : R_MAX;
+  int speedL = (deg >= 180) ? 180 : L_MAX;
+  float multiplier = (deg >= 180) ? 1.2f : 1.0f;
+  int duration = (int)(deg * MS_PER_DEGREE * multiplier);
+
+  turnEndTime    = millis() + duration;
+  currentTurnDir = dir;
+  isTurning      = true;
+
+  analogWrite(ENA, speedR);
+  analogWrite(ENB, speedL);
+
+  if (currentTurnDir == 'R') {
+    digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  } else {
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+    digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+  }
+}
+
+void updateTimedTurn() {
+  if (millis() >= turnEndTime) {
+    isTurning = false;
+    analogWrite(ENA, R_MAX);
+    analogWrite(ENB, L_MAX);
+    if (!forwardActive) stopImmediate();
+  }
+}
+
+// ================= OBSTACLE AVOIDANCE =================
+void runObstacleAvoidance() {
+  int dF = getDistance(echoFront); delay(5);
+  int dL = getDistance(echoLeft);  delay(5);
+  int dR = getDistance(echoRight); delay(5);
+
+  // Stuck detection
+  if (abs(dF - prevDF) > 3 || abs(dL - prevDL) > 3 || abs(dR - prevDR) > 3) {
+    lastChangeTime = millis();
+    prevDF = dF; prevDL = dL; prevDR = dR;
+  }
+  bool isStuck = (millis() - lastChangeTime > 3000);
+
+  int blockedCount = 0;
+  if (dF <= STOP_THRESHOLD) blockedCount++;
+  if (dL <= STOP_THRESHOLD) blockedCount++;
+  if (dR <= STOP_THRESHOLD) blockedCount++;
+
+  switch (currentOAState) {
+    case DRIVE:
+      if (isStuck) {
+        startOASweep();
+      } else if (blockedCount >= 2) {
+        stopImmediate();
+        currentOAState = STOPPED;
+        stateStartTime = millis();
+      } else {
+        handleDriveOA(dF, dL, dR);
+      }
+      break;
+
+    case STOPPED:
+      stopImmediate();
+      if (dF > EXIT_THRESHOLD && dL > EXIT_THRESHOLD && dR > EXIT_THRESHOLD) {
+        currentOAState = DRIVE;
+      } else if (isStuck && (millis() - stateStartTime > 3000)) {
+        currentOAState = REVERSING;
+        stateStartTime = millis();
+      }
+      break;
+
+    case REVERSING:
+      if (millis() - stateStartTime < REVERSE_DURATION) {
+        setMotorRight(-200);
+        setMotorLeft(-200);
+      } else {
+        stopImmediate();
+        currentOAState = DRIVE;
+      }
+      break;
+
+    case SWEEPING_OA:
+      // Managed inside startOASweep()
+      break;
+  }
+}
+
+void handleDriveOA(int dF, int dL, int dR) {
+  int targetL = R_MAX;
+  int targetR = L_MAX;
+
+  int sF;
+  if      (dF > 60) sF = R_MAX;
+  else if (dF > 20) sF = map(dF, 20, 60, MIN_SPEED_FLOOR, R_MAX);
+  else              sF = MIN_SPEED_FLOOR;
+
+  int minDist = dF;
+  char closest = 'F';
+  if (dL < minDist) { minDist = dL; closest = 'L'; }
+  if (dR < minDist) { minDist = dR; closest = 'R'; }
+
+  if (closest == 'F') {
+    targetL = sF; targetR = sF;
+    if (dF <= 40) {
+      targetR = R_MAX - ((R_MAX - sF) * 2);
+    } else if (dL < dR) targetR -= (R_MAX - dL);
+    else                 targetL -= (L_MAX - dR);
+  } else if (closest == 'L') {
+    // Obstacle on left → turn RIGHT: slow down right motor, left goes full
+    int mappedL = (dL > 40) ? R_MAX : map(constrain(dL, 20, 40), 20, 40, 0, R_MAX);
+    targetR = R_MAX - ((R_MAX - mappedL) * 2);
+    targetL = L_MAX; // left full speed
+  } else if (closest == 'R') {
+    // Obstacle on right → turn LEFT: slow down left motor, right goes full
+    int mappedR = (dR > 40) ? L_MAX : map(constrain(dR, 20, 40), 20, 40, 0, L_MAX);
+    targetL = L_MAX - ((L_MAX - mappedR) * 2);
+    targetR = R_MAX; // right full speed
+  }
+
+  setMotorLeft(constrain(targetL,  -R_MAX, R_MAX));
+  setMotorRight(constrain(targetR, -L_MAX, L_MAX));
+}
+
+// ================= HELPERS =================
+void startOASweep() {
+  currentOAState = SWEEPING_OA;
+  stopImmediate();
+  delay(200);
+  setMotorLeft(-R_MAX);
+  setMotorRight(L_MAX);
+  delay(SWEEP_TIME);
+  stopImmediate();
+  lastChangeTime = millis();
+  currentOAState = DRIVE;
+}
+
+void setMotorRight(int speed) {
+  if (speed >= 0) { digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH); analogWrite(ENA, speed); }
+  else            { digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);  analogWrite(ENA, abs(speed)); }
+}
+
+void setMotorLeft(int speed) {
+  if (speed >= 0) { digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH); analogWrite(ENB, speed); }
+  else            { digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);  analogWrite(ENB, abs(speed)); }
+}
+
+long getDistance(int echoPin) {
+  digitalWrite(trigPin, LOW);  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  long duration = pulseIn(echoPin, HIGH, 20000);
+  long distance = duration * 0.034 / 2;
+  return (distance <= 0) ? 999 : distance;
+}
+
+void stopImmediate() {
+  analogWrite(ENA, 0); analogWrite(ENB, 0);
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+}
